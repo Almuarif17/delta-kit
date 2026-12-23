@@ -5,6 +5,7 @@
 #       uses: Almuarif17/delta-kit/.github/workflows/delta-publish.yml@v1
 #       with:
 #         new_apk_path: app/build/outputs/apk/release/app-release.apk
+#         apk_artifact: new-apk               # caller's build job uploads APK; this job runs on a fresh machine
 #         package_name: com.example.myapp
 #         version_name: "2.2.3"
 #         version_code: "5"
@@ -50,6 +51,10 @@ on:
         required: false
         type: string
         default: ""       # if set, new APK cert MUST match; else read var EXPECTED_SIGNER_CERT_SHA256
+      apk_artifact:
+        required: false
+        type: string
+        default: ""       # name of artifact carrying built APK from caller's build job (if set, downloaded first)
     secrets:
       # inherit pulls GITHUB_TOKEN automatically; no signing secrets needed HERE
       # (signing happened in caller workflow before calling this)
@@ -98,6 +103,23 @@ jobs:
           which xdelta3 || echo "xdelta3 missing"
           which apksigner || echo "apksigner missing (will try build-tools path)"
 
+      - name: Download APK artifact (passed between jobs)
+        if: ${{ inputs.apk_artifact != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.apk_artifact }}
+          path: .delta-apk
+      - name: Place artifact at new_apk_path
+        if: ${{ inputs.apk_artifact != '' }}
+        run: |
+          set -e
+          DEST="${{ inputs.new_apk_path }}"
+          if [ ! -f "$DEST" ]; then
+            SRC=$(find .delta-apk -name '*.apk' -type f | head -1)
+            [ -n "$SRC" ] || { echo "::error::APK artifact contained no .apk file"; exit 1; }
+            mkdir -p "$(dirname "$DEST")"; cp "$SRC" "$DEST"
+          fi
+          ls -lh "$DEST"
       - name: Verify new APK exists + sha256
         id: newapk
         run: |
@@ -178,6 +200,8 @@ jobs:
 
       - name: Compute + verify patches
         id: patches
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           NEW_APK="${{ inputs.new_apk_path }}"
@@ -189,7 +213,8 @@ jobs:
             BTAG=$(basename "$BASE" | sed 's/^base-//;s/\.apk$//')
             # versionCode of base: read from that release's update.json if present
             BCODE=""
-            if gh release view "$BTAG" --json assets --jq -e '.assets[].name | select(.=="update.json")' >/dev/null 2>&1; then
+            ASSETS=$(gh release view "$BTAG" --json assets --jq '.assets[].name' 2>/dev/null || true)
+            if echo "$ASSETS" | grep -qx "update.json"; then
               gh release download "$BTAG" -p "update.json" -D /tmp >/dev/null 2>&1 || true
               if [ -f /tmp/update.json ]; then
                 BCODE=$(python3 -c "import json;print(json.load(open('/tmp/update.json')).get('versionCode',''))" 2>/dev/null || echo "")
