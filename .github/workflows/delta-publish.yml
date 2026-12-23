@@ -1,0 +1,347 @@
+# delta-kit — reusable patch & release publisher
+# Usage (in YOUR app repo, file .github/workflows/release.yml):
+#   jobs:
+#     release:
+#       uses: Almuarif17/delta-kit/.github/workflows/delta-publish.yml@v1
+#       with:
+#         new_apk_path: app/build/outputs/apk/release/app-release.apk
+#         apk_artifact: new-apk               # caller's build job uploads APK; this job runs on a fresh machine
+#         package_name: com.example.myapp
+#         version_name: "2.2.3"
+#         version_code: "5"
+#         keep_bases: "3"
+#         patch_tool: bsdiff
+#       secrets: inherit
+#       permissions:
+#         contents: write
+#
+# Cost: $0 on public repos (standard runners). No backend.
+# Guarantees: every patch is applied+verified in CI before upload; update.json uploaded LAST.
+
+name: delta-publish (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      new_apk_path:
+        required: true
+        type: string
+      package_name:
+        required: true
+        type: string
+      version_name:
+        required: true
+        type: string
+      version_code:
+        required: true
+        type: string
+      keep_bases:
+        required: false
+        type: string
+        default: "3"
+      patch_tool:
+        required: false
+        type: string
+        default: bsdiff   # bsdiff | xdelta3
+      release_tag:
+        required: false
+        type: string
+        default: ""       # defaults to v${version_name}
+      expected_signer_sha256:
+        required: false
+        type: string
+        default: ""       # if set, new APK cert MUST match; else read var EXPECTED_SIGNER_CERT_SHA256
+      apk_artifact:
+        required: false
+        type: string
+        default: ""       # name of artifact carrying built APK from caller's build job (if set, downloaded first)
+    secrets:
+      # inherit pulls GITHUB_TOKEN automatically; no signing secrets needed HERE
+      # (signing happened in caller workflow before calling this)
+      GH_PAT_FOR_FLEET:
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: delta-publish-${{ inputs.package_name }}-${{ inputs.release_tag || inputs.version_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Resolve tag
+        id: tag
+        run: |
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then TAG="v${{ inputs.version_name }}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag: $TAG"
+
+      - name: Checkout caller repo (for scripts if vendored)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout delta-kit scripts
+        uses: actions/checkout@v4
+        with:
+          # TODO: replace with your real delta-kit repo once created
+          repository: Almuarif17/delta-kit
+          ref: v1
+          path: .delta-kit
+        # If delta-kit not yet created, caller repo must vendor scripts/ — see fallback below.
+
+      - name: Install patch tools (2026 runners)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y bsdiff xdelta3 apksigner default-jre-headless python3 2>&1 | tail -5
+          which bsdiff || echo "bsdiff missing"
+          which xdelta3 || echo "xdelta3 missing"
+          which apksigner || echo "apksigner missing (will try build-tools path)"
+
+      - name: Download APK artifact (passed between jobs)
+        if: ${{ inputs.apk_artifact != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.apk_artifact }}
+          path: .delta-apk
+      - name: Place artifact at new_apk_path
+        if: ${{ inputs.apk_artifact != '' }}
+        run: |
+          set -e
+          DEST="${{ inputs.new_apk_path }}"
+          if [ ! -f "$DEST" ]; then
+            SRC=$(find .delta-apk -name '*.apk' -type f | head -1)
+            [ -n "$SRC" ] || { echo "::error::APK artifact contained no .apk file"; exit 1; }
+            mkdir -p "$(dirname "$DEST")"; cp "$SRC" "$DEST"
+          fi
+          ls -lh "$DEST"
+      - name: Verify new APK exists + sha256
+        id: newapk
+        run: |
+          APK="${{ inputs.new_apk_path }}"
+          if [ ! -f "$APK" ]; then echo "::error::New APK not found at $APK"; exit 1; fi
+          SHA=$(sha256sum "$APK" | awk '{print $1}')
+          SIZE=$(stat -c%s "$APK")
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "APK: $APK size=$SIZE sha=$SHA"
+
+      - name: Signer cert check (fail closed on mismatch)
+        env:
+          EXPECTED: ${{ inputs.expected_signer_sha256 }}
+          VAR_EXPECTED: ${{ vars.EXPECTED_SIGNER_CERT_SHA256 }}
+        run: |
+          set -e
+          APK="${{ inputs.new_apk_path }}"
+          EXP="$EXPECTED"
+          if [ -z "$EXP" ]; then EXP="$VAR_EXPECTED"; fi
+          # Extract cert sha256 via apksigner (preferred) else keytool fallback
+          if command -v apksigner >/dev/null 2>&1; then
+            ACT=$(apksigner verify --print-certs "$APK" 2>/dev/null | grep -i "SHA-256" | head -1 | sed 's/.*: //;s/ //g' | tr 'a-f' 'A-F' | tr -d ':')
+          else
+            # fallback: find apksigner in Android SDK
+            SDK_APK=$(find "$ANDROID_SDK_ROOT" -name apksigner -type f 2>/dev/null | head -1 || true)
+            if [ -n "$SDK_APK" ]; then
+              ACT=$("$SDK_APK" verify --print-certs "$APK" 2>/dev/null | grep -i "SHA-256" | head -1 | sed 's/.*: //;s/ //g' | tr 'a-f' 'A-F' | tr -d ':')
+            else
+              echo "::warning::apksigner not found, skipping strict cert check (NOT recommended for prod)"
+              exit 0
+            fi
+          fi
+          # Normalize expected (strip colons, uppercase)
+          EXP_N=$(echo "$EXP" | tr -d ':' | tr 'a-f' 'A-F')
+          ACT_N=$(echo "$ACT" | tr -d ':' | tr 'a-f' 'A-F')
+          echo "Expected cert: ${EXP_N:-<none set>}"
+          echo "Actual cert:   $ACT_N"
+          if [ -n "$EXP_N" ] && [ "$EXP_N" != "$ACT_N" ]; then
+            echo "::error::Signer cert MISMATCH! Refusing to publish (would break in-place updates). Expected=$EXP_N Actual=$ACT_N"
+            exit 1
+          fi
+          echo "cert=$ACT_N" >> "$GITHUB_OUTPUT"
+
+      - name: Download base APKs from recent releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p .delta-bases
+          # List recent non-draft releases, newest first, take keep_bases + 1 (skip current if exists)
+          gh release list --limit 10 --json tagName,isDraft --jq '.[] | select(.isDraft==false) | .tagName' > /tmp/tags.txt || echo "" > /tmp/tags.txt
+          cat /tmp/tags.txt
+          COUNT=0
+          KEEP="${{ inputs.keep_bases }}"
+          CURTAG="${{ steps.tag.outputs.tag }}"
+          while read -r T; do
+            [ -z "$T" ] && continue
+            if [ "$T" = "$CURTAG" ]; then echo "skip current $T"; continue; fi
+            if [ "$COUNT" -ge "$KEEP" ]; then break; fi
+            echo "--- trying base $T ---"
+            # Find full APK asset (convention: *-full.apk or *.apk, prefer *-full.apk)
+            ASSET=$(gh release view "$T" --json assets --jq '.assets[].name' | grep -E '\.apk$' | grep -E 'full\.apk$' | head -1 || true)
+            if [ -z "$ASSET" ]; then
+              ASSET=$(gh release view "$T" --json assets --jq '.assets[].name' | grep -E '\.apk$' | head -1 || true)
+            fi
+            if [ -z "$ASSET" ]; then echo "no apk in $T, skip"; continue; fi
+            echo "downloading $ASSET from $T"
+            if gh release download "$T" -p "$ASSET" -D .delta-bases; then
+              mv ".delta-bases/$ASSET" ".delta-bases/base-$T.apk" || true
+              COUNT=$((COUNT+1))
+            else
+              echo "download failed for $T"
+            fi
+          done < /tmp/tags.txt
+          echo "Bases collected: $COUNT"
+          ls -lh .delta-bases || true
+
+      - name: Compute + verify patches
+        id: patches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          NEW_APK="${{ inputs.new_apk_path }}"
+          TOOL="${{ inputs.patch_tool }}"
+          mkdir -p .delta-out/patches
+          : > .delta-out/manifest-patches.jsonl
+          for BASE in .delta-bases/base-*.apk; do
+            [ -f "$BASE" ] || continue
+            BTAG=$(basename "$BASE" | sed 's/^base-//;s/\.apk$//')
+            # versionCode of base: read from that release's update.json if present
+            BCODE=""
+            ASSETS=$(gh release view "$BTAG" --json assets --jq '.assets[].name' 2>/dev/null || true)
+            if echo "$ASSETS" | grep -qx "update.json"; then
+              gh release download "$BTAG" -p "update.json" -D /tmp >/dev/null 2>&1 || true
+              if [ -f /tmp/update.json ]; then
+                BCODE=$(python3 -c "import json;print(json.load(open('/tmp/update.json')).get('versionCode',''))" 2>/dev/null || echo "")
+                rm -f /tmp/update.json
+              fi
+            fi
+            PATCH=".delta-out/patches/patch-${BTAG}-to-${{ steps.tag.outputs.tag }}.${TOOL}.bin"
+            echo "=== $BASE (tag=$BTAG code=$BCODE) -> $PATCH via $TOOL ==="
+            if [ "$TOOL" = "xdelta3" ]; then
+              xdelta3 -e -s "$BASE" "$NEW_APK" "$PATCH"
+            else
+              bsdiff "$BASE" "$NEW_APK" "$PATCH"
+            fi
+            ls -lh "$PATCH"
+            # VERIFY: apply patch to base, compare sha with new APK
+            VERIFY_TMP="/tmp/verify-$BTAG.apk"
+            if [ "$TOOL" = "xdelta3" ]; then
+              xdelta3 -d -s "$BASE" "$PATCH" "$VERIFY_TMP"
+            else
+              bspatch "$BASE" "$VERIFY_TMP" "$PATCH"
+            fi
+            NEW_SHA="${{ steps.newapk.outputs.sha }}"
+            GOT_SHA=$(sha256sum "$VERIFY_TMP" | awk '{print $1}')
+            rm -f "$VERIFY_TMP"
+            if [ "$GOT_SHA" != "$NEW_SHA" ]; then
+              echo "::error::Patch verify FAILED for base $BTAG: got $GOT_SHA want $NEW_SHA"
+              exit 1
+            fi
+            PSHA=$(sha256sum "$PATCH" | awk '{print $1}')
+            PSIZE=$(stat -c%s "$PATCH")
+            # Emit one JSON line per patch (consumed next step)
+            python3 -c "
+          import json
+          print(json.dumps({'fromTag': '''$BTAG''', 'fromVersionCode': '''$BCODE''', 'file': '''$(basename $PATCH)''', 'sha256': '''$PSHA''', 'size': $PSIZE, 'format': '''$TOOL'''}))
+          " >> .delta-out/manifest-patches.jsonl
+            echo "OK $BTAG patch sha=$PSHA size=$PSIZE"
+          done
+          echo "Patches verified:"
+          cat .delta-out/manifest-patches.jsonl || echo "(none — first release, full APK only)"
+
+      - name: Build update.json (uploaded LAST, after patches)
+        run: |
+          set -e
+          TAG="${{ steps.tag.outputs.tag }}"
+          REPO="${{ github.repository }}"
+          BASE_URL="https://github.com/$REPO/releases/download/$TAG"
+          python3 - "$TAG" "$REPO" "${{ inputs.package_name }}" "${{ inputs.version_name }}" "${{ inputs.version_code }}" "${{ steps.newapk.outputs.sha }}" "${{ steps.newapk.outputs.size }}" <<'PY'
+          import json, sys
+          tag, repo, pkg, vname, vcode, sha, size = sys.argv[1:8]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+          full_name = f"{pkg}-{tag}-full.apk"
+          patches = []
+          try:
+              with open(".delta-out/manifest-patches.jsonl") as f:
+                  for line in f:
+                      line=line.strip()
+                      if not line: continue
+                      p=json.loads(line)
+                      # resolve fromVersionCode: int if numeric else 0 (DeltaDeck/client tolerates)
+                      try: fvc=int(p.get("fromVersionCode") or 0)
+                      except: fvc=0
+                      patches.append({
+                        "fromTag": p["fromTag"],
+                        "fromVersionCode": fvc,
+                        "url": f"{base_url}/{p['file']}",
+                        "sha256": p["sha256"],
+                        "size": int(p["size"]),
+                        "format": p["format"]
+                      })
+          except FileNotFoundError:
+              pass
+          manifest = {
+            "schemaVersion": 2,
+            "packageName": pkg,
+            "versionName": vname,
+            "versionCode": int(vcode),
+            "releaseTag": tag,
+            "fullApk": {"url": f"{base_url}/{full_name}", "sha256": sha, "size": int(size)},
+            "patches": sorted(patches, key=lambda x: x["fromVersionCode"], reverse=True),
+            "releaseNotesUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+            "minUpdaterVersion": 1
+          }
+          with open(".delta-out/update.json","w") as f:
+              json.dump(manifest,f,indent=2)
+          print(open(".delta-out/update.json").read())
+          PY
+          # Rename new APK to convention for upload
+          cp "${{ inputs.new_apk_path }}" ".delta-out/${{ inputs.package_name }}-${TAG}-full.apk"
+          ls -lh .delta-out .delta-out/patches
+
+      - name: Create/update GitHub Release + upload assets (update.json LAST)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          TAG="${{ steps.tag.outputs.tag }}"
+          TITLE="${{ inputs.package_name }} ${{ inputs.version_name }} (${{ inputs.version_code }})"
+          # create release if missing (full APK first so users always have fallback)
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TITLE" --notes "Release $TAG. Full APK + delta patches (see update.json)." .delta-out/${{ inputs.package_name }}-${TAG}-full.apk
+          else
+            gh release upload "$TAG" .delta-out/${{ inputs.package_name }}-${TAG}-full.apk --clobber
+          fi
+          # upload patches (if any)
+          if ls .delta-out/patches/* >/dev/null 2>&1; then
+            gh release upload "$TAG" .delta-out/patches/* --clobber
+          else
+            echo "no patches (first release)"
+          fi
+          # update.json LAST — clients only see consistent release after this lands
+          gh release upload "$TAG" .delta-out/update.json --clobber
+          echo "=== Release $TAG published ==="
+          gh release view "$TAG" --json assets --jq '.assets[].name'
+
+      - name: Summary card (patch savings)
+        run: |
+          NEW_SIZE="${{ steps.newapk.outputs.size }}"
+          echo "## 🚀 Delta publish done — ${{ steps.tag.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Asset | Size |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Full APK | $NEW_SIZE bytes |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f .delta-out/manifest-patches.jsonl ]; then
+            while read -r L; do
+              F=$(echo "$L" | python3 -c "import json,sys;print(json.load(sys.stdin)['file'])")
+              S=$(echo "$L" | python3 -c "import json,sys;print(json.load(sys.stdin)['size'])")
+              PCT=$(python3 -c "print(round(100*(1-$S/$NEW_SIZE),1))")
+              echo "| $F | $S bytes ($PCT% smaller) |" >> "$GITHUB_STEP_SUMMARY"
+            done < .delta-out/manifest-patches.jsonl
+          fi

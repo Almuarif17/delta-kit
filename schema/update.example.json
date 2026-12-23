@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 2,
+  "packageName": "com.example.myapp",
+  "versionName": "2.2.3",
+  "versionCode": 5,
+  "releaseTag": "v2.2.3",
+  "fullApk": {
+    "url": "https://github.com/Almuarif17/myapp/releases/download/v2.2.3/com.example.myapp-v2.2.3-full.apk",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "size": 80609280
+  },
+  "patches": [
+    {
+      "fromTag": "v2.2.2",
+      "fromVersionCode": 4,
+      "url": "https://github.com/Almuarif17/myapp/releases/download/v2.2.3/patch-v2.2.2-to-v2.2.3.bsdiff.bin",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "size": 4823449,
+      "format": "bsdiff"
+    },
+    {
+      "fromTag": "v2.2.1",
+      "fromVersionCode": 3,
+      "url": "https://github.com/Almuarif17/myapp/releases/download/v2.2.3/patch-v2.2.1-to-v2.2.3.bsdiff.bin",
+      "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "size": 6100000,
+      "format": "bsdiff"
+    }
+  ],
+  "releaseNotesUrl": "https://github.com/Almuarif17/myapp/releases/tag/v2.2.3",
+  "minUpdaterVersion": 1,
+  "signerCertSha256": "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+}
