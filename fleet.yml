@@ -1,0 +1,22 @@
+# fleet.yml — lives in Almuarif17/delta-kit on GitHub (single source of truth).
+# DeltaDeck reads/edits this via Contents API. Fleet Audit workflow loops over it.
+# Syncs to any phone you sign into — never stored only on-device.
+version: 1
+owner: Almuarif17   # or your username
+repos:
+  - name: myapp
+    package: com.example.myapp
+    template: delta-template-flutter   # which starter it came from (or 'custom')
+    track: stable                      # stable | beta | both
+    secretsProfile: default            # which signing profile (keys differ per app!)
+    enabled: true
+  - name: ChronicTube
+    package: com.example.chronictube
+    template: custom
+    track: stable
+    secretsProfile: chronictube
+    enabled: true
+defaults:
+  keepBases: 3
+  patchTool: bsdiff
+  publicRepo: true   # $0 rule: release repos stay public
