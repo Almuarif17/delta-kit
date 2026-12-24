@@ -11,8 +11,8 @@ Reusable GitHub workflow that makes tiny patch updates for your Android apps.
 
 ## After uploading (IMPORTANT, phone taps)
 1. **Releases** (right side of repo page) → **Create a new release**
-2. **Choose a tag** → type `v1` → **Create new tag**
-3. Title: `v1` → **Publish release**
+2. **Choose a tag** → type `v3` → **Create new tag**
+3. Title: `v3` → **Publish release**
    - This tag is what every app template points to (`@v3`). Without it, builds fail.
 
 ## Rules (never break)
