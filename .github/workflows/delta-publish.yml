@@ -2,7 +2,7 @@
 # Usage (in YOUR app repo, file .github/workflows/release.yml):
 #   jobs:
 #     release:
-#       uses: Almuarif17/delta-kit/.github/workflows/delta-publish.yml@v1
+#       uses: Almuarif17/delta-kit/.github/workflows/delta-publish.yml@v2
 #       with:
 #         new_apk_path: app/build/outputs/apk/release/app-release.apk
 #         apk_artifact: new-apk               # caller's build job uploads APK; this job runs on a fresh machine
