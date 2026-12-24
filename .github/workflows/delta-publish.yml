@@ -199,6 +199,16 @@ jobs:
               gh release download "$T" -p "update.json" -D /tmp/base-meta >/dev/null 2>&1 || true
               BCODE=$(python3 -c "import json;print(json.load(open('/tmp/base-meta/update.json')).get('versionCode',''))" 2>/dev/null || echo "")
             fi
+            # Legacy releases: no usable code in update.json, so fall back to release.json
+            if ! [[ "$BCODE" =~ ^[0-9]+$ ]]; then
+              BCODE=""
+              if echo "$NAMES" | grep -qx "release.json"; then
+                rm -rf /tmp/base-meta
+                gh release download "$T" -p "release.json" -D /tmp/base-meta >/dev/null 2>&1 || true
+                BCODE=$(python3 -c "import json;print(json.load(open('/tmp/base-meta/release.json')).get('versionCode',''))" 2>/dev/null || echo "")
+                if ! [[ "$BCODE" =~ ^[0-9]+$ ]]; then BCODE=""; fi
+              fi
+            fi
             if [[ "$BCODE" =~ ^[0-9]+$ ]] && [ "$BCODE" -ge "$NEW_CODE" ]; then
               echo "::warning::Skipping base $T: its versionCode $BCODE is not lower than new versionCode $NEW_CODE. Does not use a keep_bases slot."
               continue
@@ -251,6 +261,16 @@ jobs:
               if [ -f /tmp/update.json ]; then
                 BCODE=$(python3 -c "import json;print(json.load(open('/tmp/update.json')).get('versionCode',''))" 2>/dev/null || echo "")
                 rm -f /tmp/update.json
+              fi
+            fi
+            # Legacy releases: no usable code in update.json, so fall back to release.json
+            if ! [[ "$BCODE" =~ ^[0-9]+$ ]]; then
+              BCODE=""
+              if echo "$ASSETS" | grep -qx "release.json"; then
+                rm -rf /tmp/base-meta
+                gh release download "$BTAG" -p "release.json" -D /tmp/base-meta >/dev/null 2>&1 || true
+                BCODE=$(python3 -c "import json;print(json.load(open('/tmp/base-meta/release.json')).get('versionCode',''))" 2>/dev/null || echo "")
+                if ! [[ "$BCODE" =~ ^[0-9]+$ ]]; then BCODE=""; fi
               fi
             fi
             # Android refuses downgrades: never patch from a base that is the same or newer
