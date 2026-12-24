@@ -175,7 +175,8 @@ jobs:
           KEEP="${{ inputs.keep_bases }}"
           CURTAG="${{ steps.tag.outputs.tag }}"
           NEW_CODE="${{ inputs.version_code }}"
-          if [ -z "$ASSET_RE" ]; then ASSET_RE='full\.apk$'; fi
+          DEFAULT_RE='full\.apk$'
+          if [ -z "$ASSET_RE" ]; then ASSET_RE="$DEFAULT_RE"; fi
           # Expected signer, normalized like the new-APK check. Empty = no signer filter.
           EXP="$EXPECTED"
           if [ -z "$EXP" ]; then EXP="$VAR_EXPECTED"; fi
@@ -202,14 +203,13 @@ jobs:
               echo "::warning::Skipping base $T: its versionCode $BCODE is not lower than new versionCode $NEW_CODE. Does not use a keep_bases slot."
               continue
             fi
-            # Find full APK asset: full_apk_asset_regex first, then *-full.apk, then any *.apk
+            # Find full APK asset by full_apk_asset_regex. Only the default regex falls back to any *.apk:
+            # with a custom one (e.g. arm64-v8a) another APK could be the wrong ABI, so skip the base.
             ASSET=$(echo "$NAMES" | grep -E '\.apk$' | grep -E -- "$ASSET_RE" | head -1 || true)
-            if [ -z "$ASSET" ]; then
-              ASSET=$(echo "$NAMES" | grep -E '\.apk$' | grep -E 'full\.apk$' | head -1 || true)
-              if [ -z "$ASSET" ]; then ASSET=$(echo "$NAMES" | grep -E '\.apk$' | head -1 || true); fi
-              if [ -n "$ASSET" ]; then echo "no asset in $T matches '$ASSET_RE', falling back to $ASSET"; fi
+            if [ -z "$ASSET" ] && [ "$ASSET_RE" = "$DEFAULT_RE" ]; then
+              ASSET=$(echo "$NAMES" | grep -E '\.apk$' | head -1 || true)
             fi
-            if [ -z "$ASSET" ]; then echo "no apk in $T, skip"; continue; fi
+            if [ -z "$ASSET" ]; then echo "no apk matching '$ASSET_RE' in $T, skip"; continue; fi
             echo "downloading $ASSET from $T"
             if gh release download "$T" -p "$ASSET" -D .delta-bases; then
               mv ".delta-bases/$ASSET" ".delta-bases/base-$T.apk" || true
