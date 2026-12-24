@@ -206,6 +206,7 @@ jobs:
           set -e
           NEW_APK="${{ inputs.new_apk_path }}"
           TOOL="${{ inputs.patch_tool }}"
+          NEW_CODE="${{ inputs.version_code }}"
           mkdir -p .delta-out/patches
           : > .delta-out/manifest-patches.jsonl
           for BASE in .delta-bases/base-*.apk; do
@@ -220,6 +221,13 @@ jobs:
                 BCODE=$(python3 -c "import json;print(json.load(open('/tmp/update.json')).get('versionCode',''))" 2>/dev/null || echo "")
                 rm -f /tmp/update.json
               fi
+            fi
+            # Android refuses downgrades: never patch from a base that is the same or newer
+            if ! [[ "$BCODE" =~ ^[0-9]+$ ]]; then
+              echo "::warning::Base $BTAG has no usable versionCode, cannot check it against new versionCode $NEW_CODE. Building the patch anyway."
+            elif [ "$BCODE" -ge "$NEW_CODE" ]; then
+              echo "::warning::Skipping base $BTAG: its versionCode $BCODE is not lower than new versionCode $NEW_CODE."
+              continue
             fi
             PATCH=".delta-out/patches/patch-${BTAG}-to-${{ steps.tag.outputs.tag }}.${TOOL}.bin"
             echo "=== $BASE (tag=$BTAG code=$BCODE) -> $PATCH via $TOOL ==="
