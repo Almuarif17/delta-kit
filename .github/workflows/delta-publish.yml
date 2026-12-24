@@ -55,6 +55,10 @@ on:
         required: false
         type: string
         default: ""       # name of artifact carrying built APK from caller's build job (if set, downloaded first)
+      full_apk_asset_regex:
+        required: false
+        type: string
+        default: 'full\.apk$'   # picks the base APK in older releases, e.g. 'arm64-v8a\.apk$'
     secrets:
       # inherit pulls GITHUB_TOKEN automatically; no signing secrets needed HERE
       # (signing happened in caller workflow before calling this)
@@ -85,15 +89,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Checkout delta-kit scripts
-        uses: actions/checkout@v4
-        with:
-          # TODO: replace with your real delta-kit repo once created
-          repository: Almuarif17/delta-kit
-          ref: v1
-          path: .delta-kit
-        # If delta-kit not yet created, caller repo must vendor scripts/ — see fallback below.
 
       - name: Install patch tools (2026 runners)
         run: |
@@ -167,29 +162,65 @@ jobs:
       - name: Download base APKs from recent releases
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.expected_signer_sha256 }}
+          VAR_EXPECTED: ${{ vars.EXPECTED_SIGNER_CERT_SHA256 }}
+          ASSET_RE: ${{ inputs.full_apk_asset_regex }}
         run: |
           set -e
           mkdir -p .delta-bases
-          # List recent non-draft releases, newest first, take keep_bases + 1 (skip current if exists)
+          # List recent non-draft releases, newest first. Only usable bases count toward keep_bases.
           gh release list --limit 10 --json tagName,isDraft --jq '.[] | select(.isDraft==false) | .tagName' > /tmp/tags.txt || echo "" > /tmp/tags.txt
           cat /tmp/tags.txt
           COUNT=0
           KEEP="${{ inputs.keep_bases }}"
           CURTAG="${{ steps.tag.outputs.tag }}"
+          NEW_CODE="${{ inputs.version_code }}"
+          if [ -z "$ASSET_RE" ]; then ASSET_RE='full\.apk$'; fi
+          # Expected signer, normalized like the new-APK check. Empty = no signer filter.
+          EXP="$EXPECTED"
+          if [ -z "$EXP" ]; then EXP="$VAR_EXPECTED"; fi
+          EXP_N=$(echo "$EXP" | tr -d ':' | tr 'a-f' 'A-F')
+          SIGNER_TOOL=""
+          if [ -n "$EXP_N" ]; then
+            SIGNER_TOOL=$(command -v apksigner || find "$ANDROID_SDK_ROOT" -name apksigner -type f 2>/dev/null | head -1 || true)
+            if [ -z "$SIGNER_TOOL" ]; then echo "::warning::apksigner not found, base APK signers are NOT checked"; fi
+          fi
           while read -r T; do
             [ -z "$T" ] && continue
             if [ "$T" = "$CURTAG" ]; then echo "skip current $T"; continue; fi
             if [ "$COUNT" -ge "$KEEP" ]; then break; fi
             echo "--- trying base $T ---"
-            # Find full APK asset (convention: *-full.apk or *.apk, prefer *-full.apk)
-            ASSET=$(gh release view "$T" --json assets --jq '.assets[].name' | grep -E '\.apk$' | grep -E 'full\.apk$' | head -1 || true)
+            NAMES=$(gh release view "$T" --json assets --jq '.assets[].name' || true)
+            # versionCode check first: it only needs the small update.json, not the APK
+            BCODE=""
+            if echo "$NAMES" | grep -qx "update.json"; then
+              rm -rf /tmp/base-meta
+              gh release download "$T" -p "update.json" -D /tmp/base-meta >/dev/null 2>&1 || true
+              BCODE=$(python3 -c "import json;print(json.load(open('/tmp/base-meta/update.json')).get('versionCode',''))" 2>/dev/null || echo "")
+            fi
+            if [[ "$BCODE" =~ ^[0-9]+$ ]] && [ "$BCODE" -ge "$NEW_CODE" ]; then
+              echo "::warning::Skipping base $T: its versionCode $BCODE is not lower than new versionCode $NEW_CODE. Does not use a keep_bases slot."
+              continue
+            fi
+            # Find full APK asset: full_apk_asset_regex first, then *-full.apk, then any *.apk
+            ASSET=$(echo "$NAMES" | grep -E '\.apk$' | grep -E -- "$ASSET_RE" | head -1 || true)
             if [ -z "$ASSET" ]; then
-              ASSET=$(gh release view "$T" --json assets --jq '.assets[].name' | grep -E '\.apk$' | head -1 || true)
+              ASSET=$(echo "$NAMES" | grep -E '\.apk$' | grep -E 'full\.apk$' | head -1 || true)
+              if [ -z "$ASSET" ]; then ASSET=$(echo "$NAMES" | grep -E '\.apk$' | head -1 || true); fi
+              if [ -n "$ASSET" ]; then echo "no asset in $T matches '$ASSET_RE', falling back to $ASSET"; fi
             fi
             if [ -z "$ASSET" ]; then echo "no apk in $T, skip"; continue; fi
             echo "downloading $ASSET from $T"
             if gh release download "$T" -p "$ASSET" -D .delta-bases; then
               mv ".delta-bases/$ASSET" ".delta-bases/base-$T.apk" || true
+              if [ -n "$SIGNER_TOOL" ]; then
+                BCERT=$("$SIGNER_TOOL" verify --print-certs ".delta-bases/base-$T.apk" 2>/dev/null | grep -i "SHA-256" | head -1 | sed 's/.*: //;s/ //g' | tr 'a-f' 'A-F' | tr -d ':')
+                if [ "$BCERT" != "$EXP_N" ]; then
+                  echo "::warning::Skipping base $T: signer cert ${BCERT:-<unreadable>} differs from expected $EXP_N. Does not use a keep_bases slot."
+                  rm -f ".delta-bases/base-$T.apk"
+                  continue
+                fi
+              fi
               COUNT=$((COUNT+1))
             else
               echo "download failed for $T"
