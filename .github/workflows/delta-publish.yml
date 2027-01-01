@@ -126,6 +126,26 @@ jobs:
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
           echo "APK: $APK size=$SIZE sha=$SHA"
 
+      - name: Read signer cert from the exact APK to publish (fail closed)
+        id: signer
+        run: |
+          set -eu
+          APK="${{ inputs.new_apk_path }}"
+          if [ ! -f "$APK" ]; then echo "::error::Signer stamp: APK not found at $APK"; exit 1; fi
+          AS=$(command -v apksigner || true)
+          if [ -z "$AS" ]; then AS=$(find "${ANDROID_SDK_ROOT:-/usr/lib/android-sdk}" -name apksigner -type f 2>/dev/null | head -1 || true); fi
+          if [ -z "$AS" ]; then echo "::error::Signer stamp: apksigner not found, cannot stamp signerCertSha256. Refusing to publish."; exit 1; fi
+          if ! OUT=$("$AS" verify --print-certs "$APK" 2>&1); then
+            echo "::error::Signer stamp: apksigner verify failed for $APK"; echo "$OUT" | head -20; exit 1
+          fi
+          RAW=$(printf '%s\n' "$OUT" | grep -i 'SHA-256 digest' | head -1 | sed 's/^[^:]*: *//' || true)
+          CERT=$(printf '%s' "$RAW" | tr -d ': \t\r' | tr 'A-F' 'a-f')
+          if ! [[ "$CERT" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Signer stamp: no valid SHA-256 cert digest in apksigner output. Refusing to publish."; exit 1
+          fi
+          echo "signerCertSha256=$CERT" >> "$GITHUB_OUTPUT"
+          echo "Stamping signerCertSha256=$CERT (from $APK)"
+
       - name: Signer cert check (fail closed on mismatch)
         env:
           EXPECTED: ${{ inputs.expected_signer_sha256 }}
@@ -320,9 +340,11 @@ jobs:
           TAG="${{ steps.tag.outputs.tag }}"
           REPO="${{ github.repository }}"
           BASE_URL="https://github.com/$REPO/releases/download/$TAG"
-          python3 - "$TAG" "$REPO" "${{ inputs.package_name }}" "${{ inputs.version_name }}" "${{ inputs.version_code }}" "${{ steps.newapk.outputs.sha }}" "${{ steps.newapk.outputs.size }}" <<'PY'
-          import json, sys
-          tag, repo, pkg, vname, vcode, sha, size = sys.argv[1:8]
+          python3 - "$TAG" "$REPO" "${{ inputs.package_name }}" "${{ inputs.version_name }}" "${{ inputs.version_code }}" "${{ steps.newapk.outputs.sha }}" "${{ steps.newapk.outputs.size }}" "${{ steps.signer.outputs.signerCertSha256 }}" <<'PY'
+          import json, re, sys
+          tag, repo, pkg, vname, vcode, sha, size, signer = sys.argv[1:9]
+          if not re.fullmatch(r"[0-9a-f]{64}", signer):
+              sys.exit("::error::signerCertSha256 is not 64 lowercase hex chars, refusing to write update.json")
           base_url = f"https://github.com/{repo}/releases/download/{tag}"
           full_name = f"{pkg}-{tag}-full.apk"
           patches = []
@@ -352,6 +374,7 @@ jobs:
             "versionCode": int(vcode),
             "releaseTag": tag,
             "fullApk": {"url": f"{base_url}/{full_name}", "sha256": sha, "size": int(size)},
+            "signerCertSha256": signer,
             "patches": sorted(patches, key=lambda x: x["fromVersionCode"], reverse=True),
             "releaseNotesUrl": f"https://github.com/{repo}/releases/tag/{tag}",
             "minUpdaterVersion": 1
